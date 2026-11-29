@@ -476,6 +476,7 @@ packages:
       Service:
       Resolver:
       HandleTransportInterface:
+      NotificationRecorder:
 
   github.com/thunder-id/thunderid/internal/flow/mgt:
     config:

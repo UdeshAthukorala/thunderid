@@ -1,7 +1,7 @@
 # OIDC Back-Channel Logout Specification
 
 - **Status:** Final
-- **Version:** 0.7
+- **Version:** 0.8
 - **Related documents:** [threat-model.md](threat-model.md), [#5233](https://github.com/thunder-id/thunderid/issues/5233), [#5258](https://github.com/thunder-id/thunderid/discussions/5258), [OpenID Connect Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html), [OpenID Connect RP-Initiated Logout 1.0](https://openid.net/specs/openid-connect-rpinitiated-1_0.html), [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html), [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html)
 
 ## Summary
@@ -46,7 +46,7 @@ The feature uses these existing seams without changing their contracts:
 | JWT generation service | Signs the logout token. It already requires an audience, mints a unique identifier, sets the issuer and the time claims, and honours a caller-supplied token type and algorithm |
 | JWE encryption service | Encrypts the logout token for clients that negotiated ID token encryption. It gains caller-supplied protected headers, which cannot replace the computed ones (`typ`, `alg`, `enc`, `cty`, `kid`, `epk`, `iv`, `tag`, `zip`), described in [The logout token](#the-logout-token) |
 | Token configuration resolution | Resolves the issuer and signing algorithm, so a client that chose its own ID token signing algorithm gets a logout token it can verify |
-| Actor provider | Resolves a participating application's OAuth profile at delivery time |
+| Actor provider | Resolves a participating application's OAuth profile when the session ends, and again before an attempt when that read failed |
 | Observability publisher | Publishes the delivery outcome events, one per participant. Its detached-work shape, with a derived context carrying the trace id, wait group accounting, panic recovery, and a shutdown drain, is the pattern the dispatcher follows |
 | Shared HTTP client | Issues the delivery request, configured with a redirect policy that refuses to follow a 3xx and, while `server.allow_private_addresses` is false, the SSRF-safe dialer |
 
@@ -148,9 +148,9 @@ The dispatcher is the one new runtime component. It turns a terminated session i
 
 | Part | Role |
 |---|---|
-| Termination event | What the listener receives: session id, subject id, participant list, and the reason (`sign_out`, `subject_revocation`, or `session_revocation`). Copied, never referenced, so the caller's data is not shared with a goroutine |
-| Intake queue | A bounded channel of termination events, sized by `queue_size`. The listener offers to it without blocking |
-| Worker pool | A fixed set of goroutines that take events off the queue, expand each into jobs, and run deliveries |
+| Termination event | What the listener receives: session id, subject id, participant list, the reason (`sign_out`, `subject_revocation`, or `session_revocation`), and, from a revocation, a recorder the listener reports to before it returns. Copied, never referenced, so the caller's data is not shared with a goroutine |
+| Intake queue | A bounded channel of terminations, each holding the jobs for the applications to deliver to, sized by `queue_size`. The listener offers to it without blocking, and a termination with nothing to deliver takes no place on it |
+| Worker pool | A fixed set of goroutines that take terminations off the queue and run their jobs' deliveries |
 | Job | One participating application of one event: application id, session id, subject id, the attempt number, and the time the next attempt is due. The attempt number starts at 1 and goes up with each retry; once it reaches `max_attempts` the job is not retried again, and it is recorded on every outcome as `attempt_number`. The dispatcher's unit of work |
 | Retry scheduler | Holds jobs whose next attempt is not yet due and hands them back to a worker when it is. A waiting job never occupies a worker |
 | In-flight bound | A semaphore of `max_in_flight` permits, held for the duration of one HTTP attempt, shared by the whole dispatcher. Each relying party may hold at most a quarter of them, and at least one, so an endpoint that hangs cannot hold every permit while healthy ones wait; a job over its relying party's share waits on a timer for `retry_delay` without using an attempt or holding a worker |
@@ -160,14 +160,13 @@ The dispatcher is the one new runtime component. It turns a terminated session i
 
 ```mermaid
 flowchart LR
-    L["listener<br/>OnTerminated(event)"] -->|"non-blocking offer"| Q["intake queue<br/>queue_size"]
-    L -->|"queue full"| DROP["record failed: queue_full"]
-    Q --> W["worker<br/>resolve each participant's profile"]
-    W -->|"no URI"| SKIP["skip, no record"]
-    W -->|"client gone"| CNF["record failed: client_not_found"]
-    W -->|"read error"| R
-    W --> J["one job per participating application"]
-    J --> S["in-flight permit<br/>max_in_flight"]
+    L["listener<br/>OnTerminated(event)<br/>resolve each participant's profile"] -->|"no URI"| SKIP["skip, no record<br/>report not_supported"]
+    L -->|"client gone"| CNF["record failed: client_not_found<br/>report failed"]
+    L -->|"URI, or read error"| J["one job per participating application"]
+    J -->|"non-blocking offer<br/>report requested"| Q["intake queue<br/>queue_size"]
+    J -->|"queue full"| DROP["record failed: queue_full<br/>report failed"]
+    Q --> W["worker"]
+    W --> S["in-flight permit<br/>max_in_flight"]
     S --> A["attempt: resolve the profile if not yet resolved,<br/>mint token, POST, classify"]
     A -->|"200 or 204"| OK["record delivered"]
     A -->|"retryable, attempts left"| R["retry scheduler<br/>due = now + backoff or Retry-After"]
@@ -183,27 +182,27 @@ flowchart LR
 
 **Context handling.** The listener runs on the terminating request's goroutine, and that request's context is cancelled the moment its response is written. The session service therefore hands the listener a context that keeps the request's values but not its cancellation. The dispatcher still does not hold that context across goroutines: each job carries the request's trace id, and a worker builds a fresh detached context carrying that id, so outcome events and logs correlate with the logout that caused them while outliving it. This is the pattern the observability publisher already uses for detached work.
 
-**Why resolution happens in the worker.** The listener does no I/O. It copies the event and returns, so the logout path pays no configuration read for participants it will never contact. The worker resolves each participant's OAuth profile by application id through the actor provider, which covers applications and agents alike, and only then decides whether there is anything to send.
+**Why resolution happens in the listener.** A revocation through the session management API reports to its caller, for each application, whether a sign-out request was queued, the application takes none, or the request couldn't be queued, as the [session management specification](../sso-session-management/spec.md) describes. Only the listener can tell, so it resolves each participant's OAuth profile by application id through the actor provider, which covers applications and agents alike, before it offers the deliveries to the queue, and records the outcome on the event's recorder. The logout path pays one configuration read per participating application and waits on nothing outbound, and a termination with no application to deliver to takes no place on the queue. A failed read doesn't drop the delivery: the job is queued without its profile, and the worker reads it again before the first attempt.
 
 **Retry without parking a worker.** A retryable outcome computes the next due time, `retry_delay` doubled per attempt, or a `Retry-After` bounded by the longest wait of that schedule, and hands the job to the scheduler. The worker moves on immediately. If waits were slept inside the worker, a few slow relying parties would idle the whole pool during a subject-wide revocation. The scheduler selects on the dispatcher's context as well as its timers, so shutdown abandons pending waits instead of sleeping through them.
 
 **Invariants.**
 
-- The listener never blocks the terminating request and never returns an error to it. A full queue drops the event and records it; a panic is recovered by the session service.
-- Memory is bounded by `queue_size` events, each expanding to at most its participant count in jobs. Nothing is persisted.
+- The listener waits on nothing outbound and never returns an error to the terminating request: it reads each participant's profile, then offers to the queue without blocking. A full queue drops the termination and records it; a panic is recovered by the session service.
+- Memory is bounded by `queue_size` terminations, each holding at most its participant count in jobs. Nothing is persisted.
 - A job is held by exactly one goroutine at any time: a worker during an attempt, the scheduler between attempts.
 - Attempts for one participant are sequential and carry an increasing attempt number. There is no ordering across participants or across sessions, and none is needed.
-- Every job ends in exactly one terminal record: delivered, or failed with one of the reason codes in [Delivery outcomes and observability](#delivery-outcomes-and-observability). Skipping a participant with no URI is the one silent outcome, because there was nothing to attempt.
+- Every job ends in exactly one terminal record: delivered, or failed with one of the reason codes in [Delivery outcomes and observability](#delivery-outcomes-and-observability). Skipping a participant with no URI is the one outcome with no record, because there was nothing to attempt; a revocation still reports it as `not_supported`.
 - Each replica delivers only for terminations its own process handled. There is no shared queue, no lease, and no coordination, which is what alternative A1 in [#5258](https://github.com/thunder-id/thunderid/discussions/5258) traded the delivery table for.
 
 **Failure by stage.**
 
 | Stage | Failure | Outcome |
 |---|---|---|
-| Enqueue | Queue full | Event dropped, logout unaffected. Every participant is recorded `queue_full` without being resolved, so `client_id` is empty and participants without a URI are included |
-| Resolve | Profile read error | Retried like a transient error; terminal after `max_attempts` as `server_error` |
-| Resolve | Client deleted | That participant recorded `client_not_found`; the others proceed |
-| Resolve | No back-channel logout URI | Skipped, no record |
+| Resolve | Profile read error | The delivery is queued without the profile, and the worker reads it again before the first attempt; retried like a transient error, terminal after `max_attempts` as `server_error`. Reported `requested` |
+| Resolve | Client deleted | That participant recorded `client_not_found` and reported `failed`; the others proceed |
+| Resolve | No back-channel logout URI | Skipped, no record. Reported `not_supported` |
+| Enqueue | Queue full | Termination dropped, logout unaffected. Each participant it would have delivered to is recorded `queue_full` and reported `failed`; participants without a URI are not included |
 | Mint | Signing or encryption error | Attempt counted as failed; retried like a transient error, then `server_error` |
 | Send | Connection error, timeout, 5xx, 429 | Retried per [Delivery](#delivery); terminal after `max_attempts` as `unreachable` or `server_error` |
 | Send | Any other status, including a 2xx other than 200 and 204, any 3xx and any other 4xx | Terminal immediately, `rejected` |
@@ -215,11 +214,10 @@ flowchart LR
 
 This section covers one delivery attempt. How attempts are scheduled, bounded, retried, and drained is in [The dispatcher](#the-dispatcher).
 
-For each event, a worker:
+For each event, the listener first resolves each participant's OAuth profile by application id. A participant with no registered back-channel logout URI is skipped silently, and this is not an error. A participant whose client configuration has been deleted since the logout is recorded as failed with reason `client_not_found`. A failed read is not taken as a deletion: the delivery is queued, and the worker reads the profile again before the first attempt, retrying a failed read like a failed attempt. [The dispatcher](#the-dispatcher) explains why this happens in the listener. Then a worker:
 
-1. Resolves each participant's OAuth profile by application id. A participant with no registered back-channel logout URI is skipped silently, and this is not an error. A participant whose client configuration has been deleted since the logout is recorded as failed with reason `client_not_found`. A failed read is not taken as a deletion: it is retried like a failed attempt. Resolution happens here rather than in the listener so the logout path pays no configuration-store read.
-2. Delivers to the remaining participants concurrently, bounded by a global in-flight limit, so a subject-wide revocation across many sessions cannot open unbounded connections.
-3. Per delivery, mints a logout token, POSTs it, and classifies the response.
+1. Delivers to the queued participants concurrently, bounded by a global in-flight limit, so a subject-wide revocation across many sessions cannot open unbounded connections.
+2. Per delivery, mints a logout token, POSTs it, and classifies the response.
 
 The delivery request:
 
@@ -307,7 +305,7 @@ Both are set from the back-channel enablement flag alone, not from whether the l
 
 ### Delivery outcomes and observability
 
-Every participant with a registered back-channel logout URI ends in exactly one event, delivered or failed, published through the existing observability publisher the way token revocation publishes `TOKEN_REVOKED`. A termination dropped for `queue_full` or `shutdown` before it is expanded is the exception: its participants are not resolved yet, so every participant gets a failed event with an empty `client_id`, including any without a URI. These are observability events: emitted best-effort to the configured subscribers, not a durable audit trail. The audit capability proposed in [#5438](https://github.com/thunder-id/thunderid/issues/5438) can take the two event types below as inputs without any change on the delivery side, since they already carry the identifiers an audit record needs and nothing they must not.
+Every participant with a registered back-channel logout URI ends in exactly one event, delivered or failed, published through the existing observability publisher the way token revocation publishes `TOKEN_REVOKED`. A termination dropped for `queue_full` or `shutdown` records a failed event for each participant it would have delivered to, with its `client_id` unless that participant's profile read failed. These are observability events: emitted best-effort to the configured subscribers, not a durable audit trail. The audit capability proposed in [#5438](https://github.com/thunder-id/thunderid/issues/5438) can take the two event types below as inputs without any change on the delivery side, since they already carry the identifiers an audit record needs and nothing they must not.
 
 | Event | When | Data |
 |---|---|---|
@@ -430,12 +428,13 @@ With the defaults, a delivery is settled within two waits, 2 and 4 seconds, plus
 - **AC1.3:** Given a session is terminated, when the notification is delivered, then it is sent directly from ThunderID to the endpoint with no browser interaction, and it succeeds with the user agent closed.
 - **AC1.4:** Given an administrator revokes a subject's sessions, when the revocation commits, then every participant of every terminated session is notified.
 - **AC1.5:** Given an application-native sign-out through the Flow API, when the session is terminated, then notification behaves exactly as it does for the end session endpoint.
-- **AC1.6:** Given a participating application with no registered back-channel logout URI, when notifications are delivered, then that application is skipped, and the skip is not an error and produces no failure record. A termination dropped for `queue_full` or `shutdown` before it is expanded is the exception, since its participants are recorded without being resolved.
+- **AC1.6:** Given a participating application with no registered back-channel logout URI, when notifications are delivered, then that application is skipped, and the skip is not an error and produces no failure record, also when the termination is dropped for `queue_full` or `shutdown`.
 - **AC1.7:** Given the user's logout response, when notifications are dispatched, then dispatch is asynchronous with respect to that response and the post-logout redirect is not held for it.
 - **AC1.8:** Given back-channel logout is disabled in configuration, when a session is terminated, then no notification is sent and no delivery event is recorded.
 - **AC1.9:** Given an agent that is an OAuth client whose login flow has a session step, when a person signs in through it and the session is later terminated, then the agent is a participant of that session and is notified at its registered back-channel logout URI like any application.
 - **AC1.10:** Given two nodes that terminate the same session at the same moment, when the terminations commit, then each participant is notified once, by the node whose delete removed the session.
 - **AC1.11:** Given a session revoked through the session management API, when the revocation commits, then every participant of the revoked session is notified, and the participants of a session kept with `exceptCurrent=true` are not.
+- **AC1.12:** Given a session revoked through the session management API, when the listener handles the termination, then it records, before it returns, `requested` with the `backchannel_logout` channel for each application it queued a delivery for, including one whose profile read failed, `not_supported` for one with no registered URI or no OAuth client, and `failed` for one that no longer exists or whose delivery couldn't be queued.
 
 ### R2. A standards-compliant logout token
 
@@ -517,7 +516,7 @@ With the defaults, a delivery is settled within two waits, 2 and 4 seconds, plus
 
 ### R7. Every delivery is recorded
 
-**Requirement:** As a security officer or an incident responder, I want to know which applications were notified and which were not, so that I can tell where a session may still be live. The record is one observability event per participant with a registered URI (per participant, for a termination dropped before it is expanded), and a warning log line for each delivery that fails; a durable audit trail is the subject of [#5438](https://github.com/thunder-id/thunderid/issues/5438).
+**Requirement:** As a security officer or an incident responder, I want to know which applications were notified and which were not, so that I can tell where a session may still be live. The record is one observability event per participant with a registered URI, and a warning log line for each delivery that fails; a durable audit trail is the subject of [#5438](https://github.com/thunder-id/thunderid/issues/5438).
 
 **Acceptance criteria:**
 
@@ -549,3 +548,4 @@ With the defaults, a delivery is settled within two waits, 2 and 4 seconds, plus
 | 0.5 | 2026-10-31 | Participants are recorded per application and organization unit; the dispatcher notifies each application once. |
 | 0.6 | 2026-11-25 | `oauth.logout.backchannel.reject_private_addresses` is replaced by the server-wide `server.allow_private_addresses`, and the guard also refuses shared, multicast, reserved and NAT64 or 6to4 addresses. |
 | 0.7 | 2026-11-26 | Added the `session_revocation` reason and termination path, for sessions revoked through the session management API in #6152, with AC1.11. |
+| 0.8 | 2026-11-29 | The listener resolves each participant's profile when the session ends and records how it asked each application, so a revocation can return it, with AC1.12. A dropped termination records only the participants it would have delivered to. |

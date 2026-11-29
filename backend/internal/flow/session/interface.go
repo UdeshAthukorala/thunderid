@@ -89,6 +89,14 @@ type sessionStore interface {
 	DeleteParticipant(ctx context.Context, sessionID, appID, ouID string) error
 }
 
+// NotificationRecorder takes, for one terminated session, how each participating application was asked to sign
+// the subject out.
+type NotificationRecorder interface {
+	// Record notes the status for the application, with the channel the request went through, or none when
+	// nothing was sent.
+	Record(appID string, status NotificationStatus, channel NotificationChannel)
+}
+
 // applicationProvider reads the applications shown with each session. The application service satisfies it.
 // It is declared here because the application package depends on this one, so this package can't import it.
 type applicationProvider interface {

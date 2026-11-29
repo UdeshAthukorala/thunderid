@@ -1,7 +1,7 @@
 # SSO Session Management Specification
 
 - **Status:** Draft
-- **Version:** 0.6
+- **Version:** 0.7
 - **Related documents:** [Feature issue #3400: Self-service and admin session management](https://github.com/thunder-id/thunderid/issues/3400), [Design discussion #4130: Session visibility](https://github.com/thunder-id/thunderid/discussions/4130), [Revised design: session visibility and revocation](https://github.com/thunder-id/thunderid/discussions/4130#discussioncomment-18580774), [Client IP design](https://github.com/thunder-id/thunderid/discussions/4130#discussioncomment-18771408), [Design discussion #6322: Session tracking, token lifecycle and session management](https://github.com/thunder-id/thunderid/discussions/6322), [OIDC back-channel logout specification](../back-channel-logout/spec.md)
 
 ## Summary
@@ -126,11 +126,21 @@ A revocation runs the same termination as sign-out, in one transaction per call.
 
 After commit, termination listeners are notified with the reason `session_revocation`, only for sessions this call removed. Back-channel logout uses this to notify each participating application that registered an endpoint. Because revocation shares the sign-out path, Single Logout (#3399) and the session and token policy (#3403) apply to it once they land.
 
+**Response.** Every revocation route answers `200` with the sessions this call revoked, in the listing's shape and as the caller's listing shows them: an administrator confined to an organization unit, and a user, see only the participants of that unit, and only the self-service routes carry `isCurrent`. Each participant adds what revoking did for it:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `credentials` | `revoked`, `none_held` | The participant's token family was revoked, or it held none |
+| `notification` | `requested`, `not_supported`, `failed` | A sign-out request was queued for the application, it takes none, or the request couldn't be queued |
+| `channel` | `backchannel_logout` | How the request was sent, when one was made |
+
+The back-channel logout listener reports `notification` while the termination is announced. It reads each application's client then, so an application with no back-channel logout URI, or with no OAuth client to register one, reports `not_supported`, and so does every application when back-channel logout is turned off and no listener is registered. `requested` means queued, not delivered: delivery follows the response, and its outcome is published as an observability event. A session that was gone, expired or out of reach is not listed, so it is answered as one that doesn't exist.
+
 - Revoking a session signs it out: the next sign-in to its applications asks for credentials again.
 - A direct session is revoked the same way. Sign-out never ends one, since it has no handle for the sign-out flow to send, so a revocation is the way to end it on purpose.
 - Revoking every session of a user, by an administrator or by the user, ends only the sessions' grants. It does not revoke every token the user holds.
-- A self-service revocation of one session checks that the session belongs to the caller and that the caller's own listing shows it. Any other session is left as it is and the response is still `204`, as for a session that doesn't exist, so session ids can't be probed.
-- A revocation is idempotent: a session that is already gone returns `204`.
+- A self-service revocation of one session checks that the session belongs to the caller and that the caller's own listing shows it. Any other session is left as it is and the response lists no session, as for a session that doesn't exist, so session ids can't be probed.
+- A revocation is idempotent: a session that is already gone is answered with no session.
 - A delegated token, issued to a client acting for the user, can't revoke the user's sessions. It is refused with `403` and `SSM-1007`.
 
 ### Access log
@@ -165,16 +175,16 @@ ALTER TABLE "SESSION" ADD COLUMN PROPERTIES TEXT;
 
 | Specification | Change |
 |---|---|
-| `api/session.yaml` | New. The administrator and self-service session routes, the `Session` and `SessionListResponse` schemas, and the error responses |
+| `api/session.yaml` | New. The administrator and self-service session routes, the `Session`, `SessionListResponse` and `SessionRevocationResponse` schemas, and the error responses |
 
 | Method and path | Caller | Behavior |
 |---|---|---|
 | `GET /sessions?userId=` or `?appId=` | Administrator, `org:session:view` | One page of the user's live sessions, or of the live sessions the application has joined. Exactly one filter is required. An administrator confined to an organization unit gets, by user, only the sessions with an application signed in under it, and, by application, only the sessions that application itself signed in to under it. Either way only the participants of that unit are shown |
-| `DELETE /sessions?userId=` | Administrator, `org:session:delete` | Revokes every live session of the user, SSO and direct. An administrator confined to an organization unit revokes only those with an application signed in under it. `204`, also when there were none |
-| `DELETE /sessions/{sessionId}` | Administrator, `org:session:delete` | Revokes the session. An administrator confined to an organization unit revokes it only when an application signed in to it under that unit. `204`, also when it was already gone, expired or out of reach |
+| `DELETE /sessions?userId=` | Administrator, `org:session:delete` | Revokes every live session of the user, SSO and direct. An administrator confined to an organization unit revokes only those with an application signed in under it. `200` with the sessions revoked, none when there were none |
+| `DELETE /sessions/{sessionId}` | Administrator, `org:session:delete` | Revokes the session. An administrator confined to an organization unit revokes it only when an application signed in to it under that unit. `200` with the session revoked, none when it was already gone, expired or out of reach |
 | `GET /users/me/sessions` | Any signed-in user | One page of the caller's live sessions, each with `isCurrent`. Only the sessions with an application signed in under the organization unit of the sign-in that issued the token, and only those participants. User names are not resolved |
-| `DELETE /users/me/sessions` | Any signed-in user, not a delegated token | Revokes the caller's sessions that `GET /users/me/sessions` lists for the same token. `exceptCurrent=true` keeps the current one |
-| `DELETE /users/me/sessions/{sessionId}` | Any signed-in user, not a delegated token | Revokes one of the caller's sessions that `GET /users/me/sessions` lists for the same token. `204` also when there is no such session, so session IDs can't be probed |
+| `DELETE /users/me/sessions` | Any signed-in user, not a delegated token | Revokes the caller's sessions that `GET /users/me/sessions` lists for the same token. `exceptCurrent=true` keeps the current one. `200` with the sessions revoked |
+| `DELETE /users/me/sessions/{sessionId}` | Any signed-in user, not a delegated token | Revokes one of the caller's sessions that `GET /users/me/sessions` lists for the same token. `200` with the session revoked, none when there is no such session, so session IDs can't be probed |
 
 The administrator routes have their own permissions, as `/applications` and `/roles` do. A `session` resource is added under `org` on the System resource server, with the action `view`, giving `org:session:view`, and the action `delete`, giving `org:session:delete`. Listing requires `org:session:view` and revoking requires `org:session:delete`. Each reaches the organization unit the token names: the sessions with an application signed in under it, and only those participants. Revoking ends such a session whole, so the user is also signed out of its applications in other units. A token that holds one of them but names no organization unit is refused with `403`. Only the `system` permission reaches past one organization unit, as it does on every other route, so a role that holds `system`, such as the Administrator role, lists and revokes every session. There is no `system:session` permission, so there is one rule for what reaches every organization unit. Only the Data Plane serves sessions, so the Control Plane declares no session permission and its routes require `system`. The self-service routes take the user from the access token and accept no user id. The revoking ones refuse a delegated token, issued to a client acting for the user, with `403` and `SSM-1007`, as `/users/me/update-credentials` does. `GET /capabilities` reports the `session` resource with its `view` action, answered by whether the caller's token holds the permission the server requires for `GET /sessions`, and its `delete` action, answered the same way for the two `DELETE /sessions` routes. A route a plane doesn't serve reports `false`, so the Control Plane reports `session.view` and `session.delete` as `false` even to a `system` token. The permission table maps `GET /users/me/**` and the two `DELETE /users/me/sessions` routes to no permission, and the `DELETE` entries are narrow so they don't open `DELETE /users/me`.
 
@@ -321,11 +331,11 @@ The key is also exposed through the Helm chart as `configuration.server.trustedP
 
 **Acceptance criteria:**
 
-- **AC8.1:** Given a live session, when an administrator calls `DELETE /sessions/{id}`, then it returns `204`, the session no longer appears in a listing, and the next sign-in to its applications asks for credentials.
+- **AC8.1:** Given a live session, when an administrator calls `DELETE /sessions/{id}`, then it returns `200` with the session, each participant reporting `credentials: revoked`, the session no longer appears in a listing, and the next sign-in to its applications asks for credentials.
 - **AC8.2:** Given a user with several sessions, when an administrator calls `DELETE /sessions?userId=<id>`, then every session of the user is revoked.
-- **AC8.3:** Given a session that is already gone or has expired, by its stored deadlines or the timeouts in effect, when an administrator revokes it, then it returns `204` and nothing is revoked or notified.
+- **AC8.3:** Given a session that is already gone or has expired, by its stored deadlines or the timeouts in effect, when an administrator revokes it, then it returns `200` with no session, and nothing is revoked or notified.
 - **AC8.4:** Given a caller with `org:session:view` but without `org:session:delete`, when they call `DELETE /sessions/{id}` or `DELETE /sessions?userId=<id>`, then it returns `403` and nothing is revoked.
-- **AC8.5:** Given a session with an application signed in under two organization units and a caller with `org:session:delete` whose token names one of them, when they call `DELETE /sessions/{id}`, then the whole session is revoked. When the token names a unit none of its applications signed in under, it returns `204` and nothing is revoked.
+- **AC8.5:** Given a session with an application signed in under two organization units and a caller with `org:session:delete` whose token names one of them, when they call `DELETE /sessions/{id}`, then the whole session is revoked and the response lists only the participant under the token's unit. When the token names a unit none of its applications signed in under, it returns `200` with no session and nothing is revoked.
 
 ### R9. End my own sessions
 
@@ -334,10 +344,10 @@ The key is also exposed through the Helm chart as `configuration.server.trustedP
 **Acceptance criteria:**
 
 - **AC9.1:** Given one of the caller's sessions, when they call `DELETE /users/me/sessions/{id}`, then that session is revoked.
-- **AC9.2:** Given another user's session id, when the caller calls `DELETE /users/me/sessions/{id}`, then it returns `204` and the session is not revoked.
+- **AC9.2:** Given another user's session id, when the caller calls `DELETE /users/me/sessions/{id}`, then it returns `200` with no session and the session is not revoked.
 - **AC9.3:** Given a caller with several sessions, when they call `DELETE /users/me/sessions?exceptCurrent=true`, then every session but the current one is revoked and the caller stays signed in.
 - **AC9.4:** Given an access token that identifies no session of the caller, when they call `DELETE /users/me/sessions?exceptCurrent=true`, then it returns `400` with `SSM-1006` and nothing is revoked.
-- **AC9.5:** Given a caller whose access token was issued by a sign-in recorded under an organization unit, when they call `DELETE /users/me/sessions/{id}` for one of their sessions with no application signed in under that unit, then it returns `204` and the session is not revoked.
+- **AC9.5:** Given a caller whose access token was issued by a sign-in recorded under an organization unit, when they call `DELETE /users/me/sessions/{id}` for one of their sessions with no application signed in under that unit, then it returns `200` with no session and the session is not revoked.
 - **AC9.6:** Given a delegated token, issued to a client acting for the user, when it calls `DELETE /users/me/sessions` or `DELETE /users/me/sessions/{id}`, then it returns `403` with `SSM-1007` and nothing is revoked.
 
 ### R10. A revoked session is over everywhere
@@ -348,6 +358,8 @@ The key is also exposed through the Helm chart as `configuration.server.trustedP
 
 - **AC10.1:** Given a revoked session, when one of its applications refreshes a token from its latest grant in that session, then the refresh fails.
 - **AC10.2:** Given a participating application that registered a back-channel logout endpoint, when the session is revoked, then the application receives a logout token for that session.
+- **AC10.3:** Given a session with two applications, one that registered a back-channel logout endpoint and one that didn't, when it is revoked, then the response reports `credentials: revoked` for both, `notification: requested` with `channel: backchannel_logout` for the first, and `notification: not_supported` for the second.
+- **AC10.4:** Given back-channel logout turned off, when a session is revoked, then every participant reports `notification: not_supported`.
 
 ### R11. Manage sessions from the Console
 
@@ -381,3 +393,4 @@ The key is also exposed through the Helm chart as `configuration.server.trustedP
 | 0.4 | 2026-11-26 | The application page shows the Sessions tab whatever its grant types, and the Console re-reads the list every 30 seconds until a `403`. |
 | 0.5 | 2026-11-26 | Direct sessions are listed with SSO sessions, each with its `type`, a token from a direct session's sign-in finds its own session, except a CIBA or device grant token until #7072, and a direct session is revoked the same way. |
 | 0.6 | 2026-11-27 | Session revocation ported onto the session service: the revocation routes confined as the listings are, the self-service revocations reaching only the sessions the caller's own listing shows, only live sessions revoked, a self-service revocation of a session the caller doesn't have answered `204`, a delegated token refused with `SSM-1007`, and the `session.delete` capability. |
+| 0.7 | 2026-11-29 | The revocation routes answer `200` with the sessions revoked, each participant reporting `credentials`, `notification` and `channel`, and back-channel logout reports whether it queued a sign-out request for each application. |

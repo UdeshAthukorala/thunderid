@@ -615,7 +615,7 @@ func (s *service) Terminate(ctx context.Context, handle, flowID string) (*Sessio
 	if flowID != "" && sess.FlowID != flowID {
 		return nil, fmt.Errorf("session handle belongs to flow %q, expected %q", sess.FlowID, flowID)
 	}
-	if err := s.terminateSessions(ctx, []Session{*sess}, nil, TerminationReasonSignOut); err != nil {
+	if _, err := s.terminateSessions(ctx, []Session{*sess}, nil, TerminationReasonSignOut); err != nil {
 		return nil, fmt.Errorf("failed to terminate session: %w", err)
 	}
 
@@ -697,9 +697,10 @@ func (s *service) TerminateBySubject(ctx context.Context, subjectID string) erro
 // terminateSessions ends the sessions in one transaction. Each session's token families are revoked before it is
 // deleted, in the same transaction, so a crash never leaves live tokens for a deleted session. A non-nil ouID
 // ends only the sessions with an application signed in under that organization unit. Listeners are notified
-// after commit, for the sessions this call removed.
+// after commit, for the sessions this call removed, which it returns with how each participating application
+// was asked to sign the subject out.
 func (s *service) terminateSessions(ctx context.Context, sessions []Session, ouID *string,
-	reason TerminationReason) error {
+	reason TerminationReason) ([]endedSession, error) {
 	notify := s.terminationTopic.HasListeners()
 	var (
 		participants map[string][]Participant
@@ -707,18 +708,16 @@ func (s *service) terminateSessions(ctx context.Context, sessions []Session, ouI
 	)
 	if txErr := s.transactioner.Transact(ctx, func(txCtx context.Context) error {
 		ended = nil
-		if s.criteriaRevoker != nil || notify || ouID != nil {
-			var readErr error
-			participants, readErr = s.participantsBySession(txCtx, sessions)
-			switch {
-			case readErr == nil:
-			case s.criteriaRevoker != nil || ouID != nil:
-				return readErr
-			default:
-				s.logger.Error(txCtx, "Failed to read session participants before termination; "+
-					"participants will not be notified", log.Error(readErr))
-				notify = false
-			}
+		var readErr error
+		participants, readErr = s.participantsBySession(txCtx, sessions)
+		switch {
+		case readErr == nil:
+		case s.criteriaRevoker != nil || ouID != nil:
+			return readErr
+		default:
+			s.logger.Error(txCtx, "Failed to read session participants before termination; "+
+				"participants will not be notified", log.Error(readErr))
+			notify = false
 		}
 
 		for _, sess := range sessions {
@@ -740,21 +739,28 @@ func (s *service) terminateSessions(ctx context.Context, sessions []Session, ouI
 		}
 		return nil
 	}); txErr != nil {
-		return txErr
+		return nil, txErr
 	}
 
-	if !notify {
-		return nil
-	}
+	results := make([]endedSession, 0, len(ended))
 	for _, sess := range ended {
-		s.terminationTopic.Notify(ctx, TerminatedSession{
-			SessionID:    sess.SessionID,
-			SubjectID:    sess.SubjectID,
-			Participants: participants[sess.SessionID],
-			Reason:       reason,
-		})
+		result := endedSession{
+			sessionDetail:   sessionDetail{Session: sess, Participants: participants[sess.SessionID]},
+			familiesRevoked: s.criteriaRevoker != nil,
+			notifications:   notifications{},
+		}
+		if notify {
+			s.terminationTopic.Notify(ctx, TerminatedSession{
+				SessionID:     sess.SessionID,
+				SubjectID:     sess.SubjectID,
+				Participants:  result.Participants,
+				Reason:        reason,
+				Notifications: result.notifications,
+			})
+		}
+		results = append(results, result)
 	}
-	return nil
+	return results, nil
 }
 
 // DetachApplication detaches an application from every session it participates in. Narrower than
@@ -936,85 +942,95 @@ func (s *service) ListOwnSessions(ctx context.Context, limit, offset int) (
 	return s.buildListResponse(sessions, page.TotalResults, "/users/me/sessions", limit, offset, ""), nil
 }
 
-// RevokeSession ends the session with the given ID. A caller without the system permission ends it only when an
-// application signed in to it under the organization unit its token names. A session that is gone or out of
-// reach is not an error.
-func (s *service) RevokeSession(ctx context.Context, sessionID string) *tidcommon.ServiceError {
+// RevokeSession ends the session with the given ID and returns it, with what ending it did for each participating
+// application. A caller without the system permission ends it only when an application signed in to it under the
+// organization unit its token names, and sees only those applications. A session that is gone or out of reach is
+// not an error, and none is returned.
+func (s *service) RevokeSession(ctx context.Context, sessionID string) (*sessionRevocationResponse,
+	*tidcommon.ServiceError) {
 	ouID, svcErr := s.confinedOU(ctx)
 	if svcErr != nil {
-		return svcErr
+		return nil, svcErr
 	}
 
-	if err := s.revokeSession(ctx, sessionID, "", ouID); err != nil {
+	ended, err := s.revokeSession(ctx, sessionID, "", ouID)
+	if err != nil {
 		s.logger.Error(ctx, "Failed to revoke session", log.Error(err))
-		return &tidcommon.InternalServerError
+		return nil, &tidcommon.InternalServerError
 	}
-	return nil
+	return s.revocationResponse(ctx, ended, ouID, true), nil
 }
 
-// RevokeUserSessions ends the user's live sessions, SSO and direct, confined as RevokeSession is.
-func (s *service) RevokeUserSessions(ctx context.Context, userID string) *tidcommon.ServiceError {
+// RevokeUserSessions ends the user's live sessions, SSO and direct, confined as RevokeSession is, and returns them
+// as RevokeSession does.
+func (s *service) RevokeUserSessions(ctx context.Context, userID string) (*sessionRevocationResponse,
+	*tidcommon.ServiceError) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
-		return &ErrorMissingUserID
+		return nil, &ErrorMissingUserID
 	}
 	ouID, svcErr := s.confinedOU(ctx)
 	if svcErr != nil {
-		return svcErr
+		return nil, svcErr
 	}
 
-	if err := s.revokeBySubject(ctx, userID, ouID, ""); err != nil {
+	ended, err := s.revokeBySubject(ctx, userID, ouID, "")
+	if err != nil {
 		s.logger.Error(ctx, "Failed to revoke user sessions", log.Error(err))
-		return &tidcommon.InternalServerError
+		return nil, &tidcommon.InternalServerError
 	}
-	return nil
+	return s.revocationResponse(ctx, ended, ouID, true), nil
 }
 
-// RevokeOwnSession ends one of the sessions the caller's own list shows. Any other session is left as it is,
-// without an error.
-func (s *service) RevokeOwnSession(ctx context.Context, sessionID string) *tidcommon.ServiceError {
+// RevokeOwnSession ends one of the sessions the caller's own list shows and returns it, as that list shows it. Any
+// other session is left as it is, without an error, and none is returned.
+func (s *service) RevokeOwnSession(ctx context.Context, sessionID string) (*sessionRevocationResponse,
+	*tidcommon.ServiceError) {
 	subject := security.GetSubject(ctx)
-	participant, _, err := s.ownParticipant(ctx, subject)
+	participant, tokenFamilyID, err := s.ownParticipant(ctx, subject)
 	if err != nil {
 		s.logger.Error(ctx, "Failed to read the caller's session participant", log.Error(err))
-		return &tidcommon.InternalServerError
+		return nil, &tidcommon.InternalServerError
 	}
 	if participant == nil {
-		return nil
+		return &sessionRevocationResponse{Sessions: []sessionResponse{}}, nil
 	}
 
-	if err := s.revokeSession(ctx, sessionID, subject, &participant.OUID); err != nil {
+	ended, err := s.revokeSession(ctx, sessionID, subject, &participant.OUID)
+	if err != nil {
 		s.logger.Error(ctx, "Failed to revoke own session", log.Error(err))
-		return &tidcommon.InternalServerError
+		return nil, &tidcommon.InternalServerError
 	}
-	return nil
+	return s.ownRevocationResponse(ctx, ended, participant.OUID, tokenFamilyID), nil
 }
 
 // RevokeOwnSessions ends every session the caller's own list shows, or with exceptCurrent every one but the
-// session the caller's access token was issued in.
-func (s *service) RevokeOwnSessions(ctx context.Context, exceptCurrent bool) *tidcommon.ServiceError {
+// session the caller's access token was issued in, and returns them as RevokeOwnSession does.
+func (s *service) RevokeOwnSessions(ctx context.Context, exceptCurrent bool) (*sessionRevocationResponse,
+	*tidcommon.ServiceError) {
 	subject := security.GetSubject(ctx)
-	participant, _, err := s.ownParticipant(ctx, subject)
+	participant, tokenFamilyID, err := s.ownParticipant(ctx, subject)
 	if err != nil {
 		s.logger.Error(ctx, "Failed to read the caller's session participant", log.Error(err))
-		return &tidcommon.InternalServerError
+		return nil, &tidcommon.InternalServerError
 	}
 	if participant == nil {
 		if exceptCurrent {
-			return &ErrorCurrentSessionUnknown
+			return nil, &ErrorCurrentSessionUnknown
 		}
-		return nil
+		return &sessionRevocationResponse{Sessions: []sessionResponse{}}, nil
 	}
 
 	keepSessionID := ""
 	if exceptCurrent {
 		keepSessionID = participant.SessionID
 	}
-	if err := s.revokeBySubject(ctx, subject, &participant.OUID, keepSessionID); err != nil {
+	ended, err := s.revokeBySubject(ctx, subject, &participant.OUID, keepSessionID)
+	if err != nil {
 		s.logger.Error(ctx, "Failed to revoke own sessions", log.Error(err))
-		return &tidcommon.InternalServerError
+		return nil, &tidcommon.InternalServerError
 	}
-	return nil
+	return s.ownRevocationResponse(ctx, ended, participant.OUID, tokenFamilyID), nil
 }
 
 // confinedOU returns the organization unit an administrator's session request is confined to: nil when it
@@ -1049,35 +1065,39 @@ func (s *service) ownParticipant(ctx context.Context, subject string) (*Particip
 	return participant, tokenFamilyID, nil
 }
 
-// revokeSession ends the live session with the given ID, SSO or direct, as Terminate does. Live is as the resolver
-// decides it: within the stored deadlines and the timeouts in effect. A non-empty ownerSubjectID must own it, and a
-// non-nil ouID must have an application signed in to it, though the whole session ends. Any other session is left
-// as it is.
-func (s *service) revokeSession(ctx context.Context, sessionID, ownerSubjectID string, ouID *string) error {
+// revokeSession ends the live session with the given ID, SSO or direct, as Terminate does, and returns it if this
+// call ended it. Live is as the resolver decides it: within the stored deadlines and the timeouts in effect. A
+// non-empty ownerSubjectID must own it, and a non-nil ouID must have an application signed in to it, though the
+// whole session ends. Any other session is left as it is.
+func (s *service) revokeSession(ctx context.Context, sessionID, ownerSubjectID string, ouID *string) (
+	[]endedSession, error) {
 	sess, err := s.store.GetBySessionID(ctx, sessionID)
 	if err != nil {
-		return fmt.Errorf("failed to load session for revocation: %w", err)
+		return nil, fmt.Errorf("failed to load session for revocation: %w", err)
 	}
 	now := time.Now().UTC()
 	if sess == nil || !live(sess, now) || (ownerSubjectID != "" && sess.SubjectID != ownerSubjectID) {
-		return nil
+		return nil, nil
 	}
 	timeouts := s.timeouts.current(ctx)
 	if expiredAfter(sess.LastActiveAt, timeouts.Idle, now) || expiredAfter(sess.CreatedAt, timeouts.Absolute, now) {
-		return nil
+		return nil, nil
 	}
 
-	if err := s.terminateSessions(ctx, []Session{*sess}, ouID, TerminationReasonSessionRevocation); err != nil {
-		return fmt.Errorf("failed to revoke session: %w", err)
+	ended, err := s.terminateSessions(ctx, []Session{*sess}, ouID, TerminationReasonSessionRevocation)
+	if err != nil {
+		return nil, fmt.Errorf("failed to revoke session: %w", err)
 	}
 	s.logger.Debug(ctx, "Revoked session")
-	return nil
+	return ended, nil
 }
 
 // revokeBySubject ends the subject's live sessions, SSO and direct, as Terminate does, live as revokeSession decides
-// it, except keepSessionID when it is not empty. A non-nil ouID ends only those with an application signed in under
-// it. Unlike TerminateBySubject it revokes only the sessions' grants, not every token the subject holds.
-func (s *service) revokeBySubject(ctx context.Context, subjectID string, ouID *string, keepSessionID string) error {
+// it, except keepSessionID when it is not empty, and returns the sessions this call ended. A non-nil ouID ends only
+// those with an application signed in under it. Unlike TerminateBySubject it revokes only the sessions' grants,
+// not every token the subject holds.
+func (s *service) revokeBySubject(ctx context.Context, subjectID string, ouID *string, keepSessionID string) (
+	[]endedSession, error) {
 	now := time.Now().UTC()
 	timeouts := s.timeouts.current(ctx)
 	sessions, err := s.store.ListAllLiveBySubject(ctx, subjectID, liveBounds{
@@ -1086,21 +1106,64 @@ func (s *service) revokeBySubject(ctx context.Context, subjectID string, ouID *s
 		createdAfter: now.Add(-timeouts.Absolute),
 	})
 	if err != nil {
-		return fmt.Errorf("failed to list sessions by subject: %w", err)
+		return nil, fmt.Errorf("failed to list sessions by subject: %w", err)
 	}
 
 	sessions = slices.DeleteFunc(sessions, func(sess Session) bool {
 		return sess.SessionID == keepSessionID
 	})
 	if len(sessions) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	if err := s.terminateSessions(ctx, sessions, ouID, TerminationReasonSessionRevocation); err != nil {
-		return fmt.Errorf("failed to revoke subject sessions: %w", err)
+	ended, err := s.terminateSessions(ctx, sessions, ouID, TerminationReasonSessionRevocation)
+	if err != nil {
+		return nil, fmt.Errorf("failed to revoke subject sessions: %w", err)
 	}
 	s.logger.Debug(ctx, "Revoked sessions for subject", log.Int("sessionCount", len(sessions)))
-	return nil
+	return ended, nil
+}
+
+// revocationResponse builds the body of a revocation from the sessions it ended. A non-nil ouID shows only the
+// participants signed in under that organization unit, as the listing does, and withDisplays resolves the users'
+// display names.
+func (s *service) revocationResponse(ctx context.Context, ended []endedSession, ouID *string,
+	withDisplays bool) *sessionRevocationResponse {
+	shown := make([]endedSession, 0, len(ended))
+	details := make([]sessionDetail, 0, len(ended))
+	for _, result := range ended {
+		if ouID != nil {
+			result.Participants = slices.DeleteFunc(slices.Clone(result.Participants),
+				func(p Participant) bool { return p.OUID != *ouID })
+		}
+		shown = append(shown, result)
+		details = append(details, result.sessionDetail)
+	}
+
+	var displays map[string]string
+	if withDisplays {
+		displays = s.subjectDisplays(ctx, details)
+	}
+	// The caller may not be allowed to read applications, so they are read as the runtime, as in the listing.
+	apps := s.appDisplays(security.WithRuntimeContext(ctx), details)
+	sessions := make([]sessionResponse, 0, len(shown))
+	for _, result := range shown {
+		sessions = append(sessions, toRevokedSessionResponse(result, displays, apps))
+	}
+	return &sessionRevocationResponse{Sessions: sessions}
+}
+
+// ownRevocationResponse builds the body of a revocation of the caller's own sessions as the caller's list shows
+// them: only the participants signed in under the caller's organization unit, no display names, and the session
+// the caller's access token was issued in marked as current.
+func (s *service) ownRevocationResponse(ctx context.Context, ended []endedSession, ouID,
+	tokenFamilyID string) *sessionRevocationResponse {
+	resp := s.revocationResponse(ctx, ended, &ouID, false)
+	for i := range resp.Sessions {
+		isCurrent := isCurrentSession(ended[i].sessionDetail, tokenFamilyID)
+		resp.Sessions[i].IsCurrent = &isCurrent
+	}
+	return resp
 }
 
 // subjectDisplays resolves the display name of each distinct user or agent across the sessions in one read.

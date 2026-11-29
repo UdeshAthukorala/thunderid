@@ -64,43 +64,46 @@ func (h *sessionMgtHandler) HandleSelfSessionListRequest(w http.ResponseWriter, 
 	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, resp)
 }
 
-// HandleSessionRevokeRequest handles DELETE /sessions/{id}. It responds 204 even when the session is already
-// gone or out of the caller's reach.
+// HandleSessionRevokeRequest handles DELETE /sessions/{id}. It responds with the session it revoked, or with none
+// when the session is already gone or out of the caller's reach.
 func (h *sessionMgtHandler) HandleSessionRevokeRequest(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if svcErr := h.svc.RevokeSession(ctx, r.PathValue("id")); svcErr != nil {
+	resp, svcErr := h.svc.RevokeSession(ctx, r.PathValue("id"))
+	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
 	}
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusNoContent, nil)
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, resp)
 }
 
-// HandleUserSessionsRevokeRequest handles DELETE /sessions?userId=.
+// HandleUserSessionsRevokeRequest handles DELETE /sessions?userId=. It responds with the sessions it revoked.
 func (h *sessionMgtHandler) HandleUserSessionsRevokeRequest(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if svcErr := h.svc.RevokeUserSessions(ctx, r.URL.Query().Get("userId")); svcErr != nil {
+	resp, svcErr := h.svc.RevokeUserSessions(ctx, r.URL.Query().Get("userId"))
+	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
 	}
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusNoContent, nil)
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, resp)
 }
 
-// HandleSelfSessionRevokeRequest handles DELETE /users/me/sessions/{id}. It responds 204 even when the caller has
-// no such session.
+// HandleSelfSessionRevokeRequest handles DELETE /users/me/sessions/{id}. It responds with the session it revoked,
+// or with none when the caller has no such session.
 func (h *sessionMgtHandler) HandleSelfSessionRevokeRequest(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if !selfServiceCaller(ctx, w) {
 		return
 	}
-	if svcErr := h.svc.RevokeOwnSession(ctx, r.PathValue("id")); svcErr != nil {
+	resp, svcErr := h.svc.RevokeOwnSession(ctx, r.PathValue("id"))
+	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
 	}
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusNoContent, nil)
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, resp)
 }
 
 // HandleSelfSessionsRevokeRequest handles DELETE /users/me/sessions, optionally with exceptCurrent=true to keep
-// the session the caller's access token was issued in.
+// the session the caller's access token was issued in. It responds with the sessions it revoked.
 func (h *sessionMgtHandler) HandleSelfSessionsRevokeRequest(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if !selfServiceCaller(ctx, w) {
@@ -111,11 +114,12 @@ func (h *sessionMgtHandler) HandleSelfSessionsRevokeRequest(w http.ResponseWrite
 		handleError(ctx, w, &ErrorInvalidExceptCurrent)
 		return
 	}
-	if svcErr := h.svc.RevokeOwnSessions(ctx, v == "true"); svcErr != nil {
+	resp, svcErr := h.svc.RevokeOwnSessions(ctx, v == "true")
+	if svcErr != nil {
 		handleError(ctx, w, svcErr)
 		return
 	}
-	sysutils.WriteSuccessResponse(ctx, w, http.StatusNoContent, nil)
+	sysutils.WriteSuccessResponse(ctx, w, http.StatusOK, resp)
 }
 
 // selfServiceCaller reports whether the caller may revoke its own sessions, writing the error response when it

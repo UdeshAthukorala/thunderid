@@ -142,8 +142,9 @@ paths:
         revoked; tokens from an earlier grant of the same application stay valid until they expire. Tokens that were not issued
         through a session are not affected. Requires the `org:session:delete` permission, which revokes only
         the user's sessions with an application signed in under the organization unit the token names. Each
-        such session ends whole, signing the user out of its applications in other units too. The
-        `system` permission revokes every session of the user.
+        such session ends whole, signing the user out of its applications in other units too, though the
+        response lists only the applications under that unit. The `system` permission revokes every session of
+        the user. The response lists the sessions revoked, with what revoking each did for its applications.
       parameters:
         - in: query
           name: userId
@@ -152,8 +153,12 @@ paths:
           schema:
             type: string
       responses:
-        "204":
-          description: The user's sessions were revoked, or the user had none
+        "200":
+          description: The sessions that were revoked, none when the user had none
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionRevocationResponse'
         "400":
           description: The userId query parameter is missing
           content:
@@ -186,14 +191,43 @@ paths:
         applications asks for credentials again. Only each application's latest grant in the session is
         revoked; tokens from an earlier grant of the same application stay valid until they expire. Requires
         the `org:session:delete` permission, which revokes the session only when an application signed in to
-        it under the organization unit the token names, and then ends it whole. Otherwise nothing is revoked
-        and it returns `204` as for a session that is already gone or expired. The `system` permission revokes any
-        session.
+        it under the organization unit the token names, and then ends it whole, though the response lists only
+        the applications under that unit. Otherwise nothing is revoked and the response lists no session, as for
+        a session that is already gone or expired. The `system` permission revokes any session. The response
+        lists the session revoked, with what revoking it did for its applications.
       parameters:
         - $ref: '#/components/parameters/sessionIdPathParam'
       responses:
-        "204":
-          description: The session was revoked, or it was already gone
+        "200":
+          description: The session that was revoked, or none when it was already gone or out of reach
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionRevocationResponse'
+              example:
+                sessions:
+                  - id: "019a1b2c-0000-7000-8000-0000000000aa"
+                    type: SSO
+                    userId: "019a1b2c-0000-7000-8000-000000000001"
+                    userDisplayName: "Alice"
+                    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0"
+                    authenticatedAt: "2026-11-26T09:12:00Z"
+                    createdAt: "2026-11-26T09:12:00Z"
+                    lastActiveAt: "2026-11-26T09:41:00Z"
+                    participants:
+                      - appId: "019a1b2c-0000-7000-8000-0000000000a1"
+                        appName: "Wayfinder"
+                        firstJoinedAt: "2026-11-26T09:12:00Z"
+                        lastActiveAt: "2026-11-26T09:41:00Z"
+                        credentials: revoked
+                        notification: requested
+                        channel: backchannel_logout
+                      - appId: "019a1b2c-0000-7000-8000-0000000000a2"
+                        appName: "Reports"
+                        firstJoinedAt: "2026-11-26T09:20:00Z"
+                        lastActiveAt: "2026-11-26T09:20:00Z"
+                        credentials: revoked
+                        notification: not_supported
         "401":
           $ref: '#/components/responses/Unauthorized'
         "403":
@@ -249,7 +283,8 @@ paths:
         sessions that `GET /users/me/sessions` lists are revoked: those with an application signed in under
         the same organization unit as the sign-in that issued the access token. An access token that no
         session issued revokes nothing. A delegated token, issued to a client acting for the user, is
-        refused.
+        refused. The response lists the sessions revoked as `GET /users/me/sessions` lists them, with what
+        revoking each did for its applications.
       security:
         - OAuth2: []
       parameters:
@@ -261,8 +296,12 @@ paths:
             type: boolean
             default: false
       responses:
-        "204":
-          description: The sessions were revoked, or none were left
+        "200":
+          description: The sessions that were revoked, or none when none were left
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionRevocationResponse'
         "400":
           description: Invalid exceptCurrent, or the access token doesn't identify the current session
           content:
@@ -309,15 +348,21 @@ paths:
         revoked; tokens from an earlier grant of the same application stay valid until they expire. Only a
         session that `GET /users/me/sessions` lists is revoked. Any other session, such as another user's, an
         expired one, or one with no application signed in under the same organization unit as the sign-in
-        that issued the access token, is left as it is and the response is still `204`, so session IDs
-        can't be probed. A delegated token, issued to a client acting for the user, is refused.
+        that issued the access token, is left as it is and the response lists no session, as for one that
+        doesn't exist, so session IDs can't be probed. A delegated token, issued to a client acting for the
+        user, is refused. The response lists the session revoked as `GET /users/me/sessions` lists it, with
+        what revoking it did for its applications.
       security:
         - OAuth2: []
       parameters:
         - $ref: '#/components/parameters/sessionIdPathParam'
       responses:
-        "204":
-          description: The session was revoked, or the caller has no such session
+        "200":
+          description: The session that was revoked, or none when the caller has no such session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionRevocationResponse'
         "401":
           $ref: '#/components/responses/Unauthorized'
         "403":
@@ -496,6 +541,28 @@ components:
         lastActiveAt:
           type: string
           format: date-time
+        credentials:
+          type: string
+          enum: [revoked, none_held]
+          description: >-
+            Only in a revocation response. `revoked` when the application's grant in the session was revoked, so
+            its refresh and access tokens from that grant are refused. `none_held` when it held none to revoke.
+        notification:
+          type: string
+          enum: [requested, not_supported, failed]
+          description: >-
+            Only in a revocation response. How the application was asked to sign the user out. `requested` when a
+            sign-out request was queued for it. It is delivered after the response, so it doesn't say the
+            application received it or acted on it. `not_supported` when the application takes no sign-out
+            request, such as one that registered no back-channel logout URI, or when back-channel logout is
+            turned off. `failed` when the request couldn't be queued. The delivery outcome is published as an
+            observability event, not returned.
+        channel:
+          type: string
+          enum: [backchannel_logout]
+          description: >-
+            Only in a revocation response, when `notification` is `requested` or `failed`. How the sign-out
+            request was sent.
 
     SessionListResponse:
       type: object
@@ -518,6 +585,19 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Link'
+
+    SessionRevocationResponse:
+      type: object
+      required: [sessions]
+      properties:
+        sessions:
+          type: array
+          description: >-
+            The sessions this request revoked, each with what revoking it did for each application. Empty when
+            there was nothing to revoke. A session that another request revoked at the same time is in that
+            request's response, not this one's.
+          items:
+            $ref: '#/components/schemas/Session'
 
     Link:
       type: object

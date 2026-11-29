@@ -101,6 +101,27 @@ func (ts *SessionAPITestSuite) deleteSessions(client *http.Client, path string) 
 	return status, raw
 }
 
+// revoke sends a DELETE to the session management API with client, requires it to succeed, and returns the
+// sessions it reports revoked.
+func (ts *SessionAPITestSuite) revoke(client *http.Client, path string) []testutils.SessionView {
+	ts.T().Helper()
+	status, raw := ts.deleteSessions(client, path)
+	ts.Require().Equal(http.StatusOK, status, raw)
+	var resp testutils.SessionRevocationView
+	ts.Require().NoError(json.Unmarshal([]byte(raw), &resp), raw)
+	ts.Require().NotNil(resp.Sessions, "the sessions are listed even when none were revoked: %s", raw)
+	return resp.Sessions
+}
+
+// assertOnlyUnderUnit asserts that a revoked session reports only the applications signed in under the unit.
+func (ts *SessionAPITestSuite) assertOnlyUnderUnit(sess testutils.SessionView, ouID string) {
+	ts.T().Helper()
+	ts.Require().NotEmpty(sess.Participants)
+	for _, p := range sess.Participants {
+		ts.Equal(ouID, p.OUID, "only the applications under the caller's unit are reported")
+	}
+}
+
 // authorize starts an authorization code flow as the client and returns the authId and executionId.
 func (ts *SessionAPITestSuite) authorize(client *http.Client, cID, scope, state string) (string, string) {
 	params := url.Values{}

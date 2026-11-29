@@ -12,8 +12,8 @@ import (
 	"github.com/thunder-id/thunderid/tests/integration/testutils"
 )
 
-// An administrator revokes one session: its token stops working, the browser has to sign in again,
-// and revoking it again still succeeds.
+// An administrator revokes one session: the response reports it with its application's grant revoked, its token
+// stops working, the browser has to sign in again, and revoking it again still succeeds and reports nothing.
 func (ts *SessionAPITestSuite) TestAdminRevokesSession() {
 	ts.createUser("session_api_revoke_one_user")
 	client := ts.newSessionClient()
@@ -21,8 +21,15 @@ func (ts *SessionAPITestSuite) TestAdminRevokesSession() {
 	other := ts.signIn(ts.newSessionClient(), "session_api_revoke_one_user", "openid", "revoke_one_2")
 	sessionID := ts.currentSessionID(tokens.AccessToken)
 
-	status, raw := ts.deleteSessions(testutils.GetHTTPClient(), "/sessions/"+url.PathEscape(sessionID))
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	revoked := ts.revoke(testutils.GetHTTPClient(), "/sessions/"+url.PathEscape(sessionID))
+	ts.Require().Len(revoked, 1)
+	ts.Equal(sessionID, revoked[0].ID)
+	ts.Require().NotEmpty(revoked[0].Participants)
+	for _, p := range revoked[0].Participants {
+		ts.Equal("revoked", p.Credentials, "the application's grant is revoked")
+		ts.Equal("not_supported", p.Notification, "an application without a back-channel logout URI isn't asked")
+		ts.Empty(p.Channel)
+	}
 
 	ts.False(ts.introspectActive(tokens.AccessToken), "the revoked session's token is no longer active")
 	ts.True(ts.introspectActive(other.AccessToken), "the user's other session is untouched")
@@ -30,8 +37,8 @@ func (ts *SessionAPITestSuite) TestAdminRevokesSession() {
 	// signIn asserts the flow asks for credentials, so the session no longer backs SSO.
 	ts.signIn(client, "session_api_revoke_one_user", "openid", "revoke_one_3")
 
-	status, raw = ts.deleteSessions(testutils.GetHTTPClient(), "/sessions/"+url.PathEscape(sessionID))
-	ts.Equal(http.StatusNoContent, status, "revoking a session that is already gone still succeeds: %s", raw)
+	ts.Empty(ts.revoke(testutils.GetHTTPClient(), "/sessions/"+url.PathEscape(sessionID)),
+		"revoking a session that is already gone still succeeds, and reports nothing")
 }
 
 // An administrator revokes all of a user's sessions.
@@ -40,13 +47,13 @@ func (ts *SessionAPITestSuite) TestAdminRevokesUserSessions() {
 	first := ts.signIn(ts.newSessionClient(), "session_api_revoke_all_user", "openid", "revoke_all_1")
 	second := ts.signIn(ts.newSessionClient(), "session_api_revoke_all_user", "openid", "revoke_all_2")
 
-	status, raw := ts.deleteSessions(testutils.GetHTTPClient(), "/sessions?userId="+url.QueryEscape(userID))
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	ts.Len(ts.revoke(testutils.GetHTTPClient(), "/sessions?userId="+url.QueryEscape(userID)), 2,
+		"both sessions are reported")
 
 	ts.False(ts.introspectActive(first.AccessToken), "every session's token is revoked")
 	ts.False(ts.introspectActive(second.AccessToken), "every session's token is revoked")
 	var list testutils.SessionListView
-	status, raw = ts.getSessions(testutils.GetHTTPClient(), "/sessions?userId="+url.QueryEscape(userID), &list)
+	status, raw := ts.getSessions(testutils.GetHTTPClient(), "/sessions?userId="+url.QueryEscape(userID), &list)
 	ts.Require().Equal(http.StatusOK, status, raw)
 	ts.Zero(list.TotalResults, "no session is left")
 
@@ -68,15 +75,16 @@ func (ts *SessionAPITestSuite) TestAdminRevokesDirectSessions() {
 		"revoke_direct_admin_2")
 	directID := ts.assertDirectSessionListed(directAppID, userID, direct.AccessToken)
 
-	status, raw := ts.deleteSessions(testutils.GetHTTPClient(), "/sessions/"+url.PathEscape(directID))
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	revoked := ts.revoke(testutils.GetHTTPClient(), "/sessions/"+url.PathEscape(directID))
+	ts.Require().Len(revoked, 1)
+	ts.Equal("DIRECT", revoked[0].Type)
 	ts.False(ts.introspectActive(direct.AccessToken), "the revoked direct session's token is no longer active")
 	ts.True(ts.introspectActive(sso.AccessToken), "the user's SSO session is untouched")
 
 	direct = ts.signInAs(ts.newSessionClient(), directClientID, clientSecret, username, "openid",
 		"revoke_direct_admin_3")
-	status, raw = ts.deleteSessions(testutils.GetHTTPClient(), "/sessions?userId="+url.QueryEscape(userID))
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	ts.Len(ts.revoke(testutils.GetHTTPClient(), "/sessions?userId="+url.QueryEscape(userID)), 2,
+		"the direct session is reported with the SSO session")
 	ts.False(ts.introspectActive(direct.AccessToken), "the direct session is revoked with the user's sessions")
 	ts.False(ts.introspectActive(sso.AccessToken), "the SSO session is revoked with the user's sessions")
 }
@@ -104,17 +112,17 @@ func (ts *SessionAPITestSuite) TestSessionDeletePermissionRevokesOthers() {
 	}
 	ts.True(ts.introspectActive(tokens.AccessToken), "the viewer revoked nothing")
 
-	status, raw := ts.deleteSessions(testutils.GetHTTPClientWithToken(revoker), "/sessions/"+url.PathEscape(sessionID))
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	revoked := ts.revoke(testutils.GetHTTPClientWithToken(revoker), "/sessions/"+url.PathEscape(sessionID))
+	ts.Require().Len(revoked, 1)
+	ts.Equal(sessionID, revoked[0].ID)
 	ts.False(ts.introspectActive(tokens.AccessToken), "the session's token is revoked")
 
-	status, raw = ts.deleteSessions(testutils.GetHTTPClientWithToken(revoker),
-		"/sessions?userId="+url.QueryEscape(userID))
-	ts.Equal(http.StatusNoContent, status, raw)
+	ts.Empty(ts.revoke(testutils.GetHTTPClientWithToken(revoker), "/sessions?userId="+url.QueryEscape(userID)),
+		"the user has no session left to revoke")
 }
 
 // A user revokes one of their own sessions. Another user's session, or one that is already gone, is left as it
-// is with a 204 alike, so session IDs can't be probed.
+// is and reported alike, as nothing revoked, so session IDs can't be probed.
 func (ts *SessionAPITestSuite) TestUserRevokesOwnSession() {
 	ts.createUser("session_api_revoke_self_user")
 	ts.createUser("session_api_revoke_self_other")
@@ -125,16 +133,19 @@ func (ts *SessionAPITestSuite) TestUserRevokesOwnSession() {
 	otherUsersID := ts.currentSessionID(someoneElse.AccessToken)
 	self := testutils.GetHTTPClientWithToken(current.AccessToken)
 
-	status, raw := ts.deleteSessions(self, "/users/me/sessions/"+url.PathEscape(otherUsersID))
-	ts.Equal(http.StatusNoContent, status, "another user's session looks like a missing one: %s", raw)
+	ts.Empty(ts.revoke(self, "/users/me/sessions/"+url.PathEscape(otherUsersID)),
+		"another user's session looks like a missing one")
 	ts.True(ts.introspectActive(someoneElse.AccessToken), "the other user's session is untouched")
 
-	status, raw = ts.deleteSessions(self, "/users/me/sessions/"+url.PathEscape(stolenID))
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	revoked := ts.revoke(self, "/users/me/sessions/"+url.PathEscape(stolenID))
+	ts.Require().Len(revoked, 1)
+	ts.Equal(stolenID, revoked[0].ID)
+	ts.Require().NotNil(revoked[0].IsCurrent)
+	ts.False(*revoked[0].IsCurrent, "the caller's token came from another session")
 	ts.False(ts.introspectActive(stolen.AccessToken), "the revoked session's token is no longer active")
 
-	status, raw = ts.deleteSessions(self, "/users/me/sessions/"+url.PathEscape(stolenID))
-	ts.Equal(http.StatusNoContent, status, "revoking a session that is already gone still succeeds: %s", raw)
+	ts.Empty(ts.revoke(self, "/users/me/sessions/"+url.PathEscape(stolenID)),
+		"revoking a session that is already gone still succeeds, and reports nothing")
 	ts.True(ts.introspectActive(current.AccessToken), "the caller's own session is untouched")
 }
 
@@ -145,9 +156,9 @@ func (ts *SessionAPITestSuite) TestUserRevokesOtherSessions() {
 	other := ts.signIn(ts.newSessionClient(), "session_api_revoke_rest_user", "openid", "revoke_rest_2")
 	currentID := ts.currentSessionID(current.AccessToken)
 
-	status, raw := ts.deleteSessions(testutils.GetHTTPClientWithToken(current.AccessToken),
-		"/users/me/sessions?exceptCurrent=true")
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	revoked := ts.revoke(testutils.GetHTTPClientWithToken(current.AccessToken), "/users/me/sessions?exceptCurrent=true")
+	ts.Require().Len(revoked, 1)
+	ts.NotEqual(currentID, revoked[0].ID)
 
 	ts.True(ts.introspectActive(current.AccessToken), "the current session is kept")
 	ts.False(ts.introspectActive(other.AccessToken), "the other session is revoked")
@@ -155,8 +166,11 @@ func (ts *SessionAPITestSuite) TestUserRevokesOtherSessions() {
 	ts.Require().Len(list.Sessions, 1)
 	ts.Equal(currentID, list.Sessions[0].ID)
 
-	status, raw = ts.deleteSessions(testutils.GetHTTPClientWithToken(current.AccessToken), "/users/me/sessions")
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	revoked = ts.revoke(testutils.GetHTTPClientWithToken(current.AccessToken), "/users/me/sessions")
+	ts.Require().Len(revoked, 1)
+	ts.Equal(currentID, revoked[0].ID)
+	ts.Require().NotNil(revoked[0].IsCurrent)
+	ts.True(*revoked[0].IsCurrent, "the session the caller's token came from is reported as current")
 	ts.False(ts.introspectActive(current.AccessToken), "without exceptCurrent every session goes")
 }
 
@@ -231,12 +245,13 @@ func (ts *SessionAPITestSuite) TestRevokeIsConfinedToTheCallersUnit() {
 	ts.Run("administrator", func() {
 		parentToken, _ := signInToChild("revoke_ou_admin")
 
-		status, raw := ts.deleteSessions(childAdmin, "/sessions/"+url.PathEscape(parentOnlyID))
-		ts.Require().Equal(http.StatusNoContent, status, raw)
+		ts.Empty(ts.revoke(childAdmin, "/sessions/"+url.PathEscape(parentOnlyID)),
+			"a session out of the unit is not revoked")
 		ts.True(ts.introspectActive(parentOnly.AccessToken), "a session out of the unit is left alone")
 
-		status, raw = ts.deleteSessions(childAdmin, "/sessions?userId="+url.QueryEscape(userID))
-		ts.Require().Equal(http.StatusNoContent, status, raw)
+		revoked := ts.revoke(childAdmin, "/sessions?userId="+url.QueryEscape(userID))
+		ts.Require().Len(revoked, 1)
+		ts.assertOnlyUnderUnit(revoked[0], childOUID)
 		ts.True(ts.introspectActive(parentOnly.AccessToken), "a session out of the unit is left alone")
 		ts.False(ts.introspectActive(parentToken), "the session with the child's app ends whole")
 	})
@@ -244,12 +259,13 @@ func (ts *SessionAPITestSuite) TestRevokeIsConfinedToTheCallersUnit() {
 		parentToken, childToken := signInToChild("revoke_ou_self")
 		self := testutils.GetHTTPClientWithToken(childToken)
 
-		status, raw := ts.deleteSessions(self, "/users/me/sessions/"+url.PathEscape(parentOnlyID))
-		ts.Require().Equal(http.StatusNoContent, status, raw)
+		ts.Empty(ts.revoke(self, "/users/me/sessions/"+url.PathEscape(parentOnlyID)),
+			"a session the child's list doesn't show is not revoked")
 		ts.True(ts.introspectActive(parentOnly.AccessToken), "a session the child's list doesn't show is left alone")
 
-		status, raw = ts.deleteSessions(self, "/users/me/sessions")
-		ts.Require().Equal(http.StatusNoContent, status, raw)
+		revoked := ts.revoke(self, "/users/me/sessions")
+		ts.Require().Len(revoked, 1)
+		ts.assertOnlyUnderUnit(revoked[0], childOUID)
 		ts.True(ts.introspectActive(parentOnly.AccessToken), "a session the child's list doesn't show is left alone")
 		ts.False(ts.introspectActive(parentToken), "the session with the child's app ends whole")
 	})

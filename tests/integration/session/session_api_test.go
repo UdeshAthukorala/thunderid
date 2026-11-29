@@ -608,10 +608,12 @@ func (ts *SessionAPITestSuite) TestOrgAdminSeesOnlyItsOU() {
 		ts.Require().NotNil(own.Sessions[0].IsCurrent)
 		ts.True(*own.Sessions[0].IsCurrent, "the %s token's session is the current one", tc.name)
 	}
-	// Revoking from one unit ends the whole session, signing the user out of the other unit too.
-	status, raw = ts.deleteSessions(testutils.GetHTTPClientWithToken(childToken),
+	// Revoking from one unit ends the whole session, signing the user out of the other unit too, though the
+	// response reports only the unit's applications.
+	revoked := ts.revoke(testutils.GetHTTPClientWithToken(childToken),
 		"/users/me/sessions/"+url.PathEscape(all.Sessions[0].ID))
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	ts.Require().Len(revoked, 1)
+	ts.assertOnlyUnderUnit(revoked[0], childOUID)
 	var after testutils.SessionListView
 	status, raw = ts.getSessions(testutils.GetHTTPClient(), "/sessions?userId="+url.QueryEscape(userID), &after)
 	ts.Require().Equal(http.StatusOK, status, raw)

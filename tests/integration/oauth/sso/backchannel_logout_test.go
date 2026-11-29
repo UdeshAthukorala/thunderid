@@ -4,6 +4,7 @@
 package sso
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -331,11 +332,51 @@ func (ts *SSOLogoutTestSuite) TestBackchannelLogout_SessionRevocationNotifiesOnl
 	status, raw, err := testutils.DeleteSessions(testutils.GetHTTPClientWithToken(kept.AccessToken),
 		"/users/me/sessions?exceptCurrent=true")
 	ts.Require().NoError(err)
-	ts.Require().Equal(http.StatusNoContent, status, raw)
+	ts.Require().Equal(http.StatusOK, status, raw)
 
 	got := receiver.await(ts, 1)
 	ts.assertLogoutToken(got[0], "sso_bcl_revoke_client", revoked.IDToken)
 	receiver.quiet(ts, time.Second)
+}
+
+// Revoking a session reports, for each of its applications, how it was asked to sign the user out: a request
+// through back-channel logout for the one that registered a URI, and none for the one that didn't.
+func (ts *SSOLogoutTestSuite) TestBackchannelLogout_SessionRevocationReportsEachApplication() {
+	username := "sso_bcl_report_user"
+	ts.createUser(username)
+
+	receiver := ts.newLogoutReceiver(http.StatusOK)
+	ts.createBackchannelApplication("SSOBackchannelReportApp", "sso_bcl_report_client", "sso_bcl_report_secret",
+		receiver.srv.URL+"/bcl")
+
+	client := ts.newSessionClient()
+	first := ts.loginTokens(client, username, "bcl_report_1")
+	partner := ts.joinSession(client, "sso_bcl_report_client", "sso_bcl_report_secret", "bcl_report_2")
+
+	status, raw, err := testutils.DeleteSessions(testutils.GetHTTPClientWithToken(first.AccessToken),
+		"/users/me/sessions")
+	ts.Require().NoError(err)
+	ts.Require().Equal(http.StatusOK, status, raw)
+
+	var resp testutils.SessionRevocationView
+	ts.Require().NoError(json.Unmarshal([]byte(raw), &resp), raw)
+	ts.Require().Len(resp.Sessions, 1, raw)
+	ts.Require().NotNil(resp.Sessions[0].IsCurrent)
+	ts.True(*resp.Sessions[0].IsCurrent, "the caller's token came from the revoked session")
+	ts.Require().Len(resp.Sessions[0].Participants, 2, raw)
+	for _, p := range resp.Sessions[0].Participants {
+		ts.Equal("revoked", p.Credentials, raw)
+		if p.AppName == "SSOBackchannelReportApp" {
+			ts.Equal("requested", p.Notification, raw)
+			ts.Equal("backchannel_logout", p.Channel, raw)
+		} else {
+			ts.Equal("not_supported", p.Notification, raw)
+			ts.Empty(p.Channel, raw)
+		}
+	}
+
+	got := receiver.await(ts, 1)
+	ts.assertLogoutToken(got[0], "sso_bcl_report_client", partner.IDToken)
 }
 
 // A transient failure is retried with a freshly built token, and a redirect is never followed.

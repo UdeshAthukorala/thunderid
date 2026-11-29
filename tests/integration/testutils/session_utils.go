@@ -21,10 +21,18 @@ type SessionView struct {
 	LastActiveIP    string `json:"lastActiveIp"`
 	IsCurrent       *bool  `json:"isCurrent"`
 	Participants    []struct {
-		AppID   string `json:"appId"`
-		OUID    string `json:"ouId"`
-		AppName string `json:"appName"`
+		AppID        string `json:"appId"`
+		OUID         string `json:"ouId"`
+		AppName      string `json:"appName"`
+		Credentials  string `json:"credentials"`
+		Notification string `json:"notification"`
+		Channel      string `json:"channel"`
 	} `json:"participants"`
+}
+
+// SessionRevocationView is the body of a DELETE to the session management API: the sessions it revoked.
+type SessionRevocationView struct {
+	Sessions []SessionView `json:"sessions"`
 }
 
 // SessionListView is a page of sessions from GET /sessions or GET /users/me/sessions.

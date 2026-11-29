@@ -173,10 +173,11 @@ func deleteRequest(r *http.Request) *http.Request {
 }
 
 func (s *HandlerTestSuite) TestRevoke_ByID() {
-	s.Run("already gone is a 204", func() {
+	s.Run("already gone returns no session", func() {
 		s.store.EXPECT().GetBySessionID(mock.Anything, "sess-gone").Return(nil, nil).Once()
 		w := s.serve(deleteRequest(adminRequest("/sessions/sess-gone")))
-		s.Equal(http.StatusNoContent, w.Code)
+		s.Equal(http.StatusOK, w.Code)
+		s.JSONEq(`{"sessions":[]}`, w.Body.String())
 	})
 	s.Run("unauthorized", func() {
 		w := s.serve(deleteRequest(userRequest("/sessions/sess-1")))
@@ -190,10 +191,11 @@ func (s *HandlerTestSuite) TestRevoke_ByID() {
 }
 
 func (s *HandlerTestSuite) TestRevoke_ByUser() {
-	s.Run("revoked", func() {
+	s.Run("none to revoke", func() {
 		s.store.EXPECT().ListAllLiveBySubject(mock.Anything, "user-1", mock.Anything).Return([]Session{}, nil).Once()
 		w := s.serve(deleteRequest(adminRequest("/sessions?userId=user-1")))
-		s.Equal(http.StatusNoContent, w.Code)
+		s.Equal(http.StatusOK, w.Code)
+		s.JSONEq(`{"sessions":[]}`, w.Body.String())
 	})
 	s.Run("missing userId", func() {
 		w := s.serve(deleteRequest(adminRequest("/sessions?userId=%20")))
@@ -203,11 +205,12 @@ func (s *HandlerTestSuite) TestRevoke_ByUser() {
 }
 
 func (s *HandlerTestSuite) TestRevokeSelf_ByID() {
-	s.Run("no such session is a 204", func() {
+	s.Run("no such session returns none", func() {
 		s.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-1").
 			Return(nil, nil).Once()
 		w := s.serve(deleteRequest(selfRequest("/users/me/sessions/sess-1")))
-		s.Equal(http.StatusNoContent, w.Code)
+		s.Equal(http.StatusOK, w.Code)
+		s.JSONEq(`{"sessions":[]}`, w.Body.String())
 	})
 	s.Run("server error", func() {
 		s.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-1").
@@ -233,11 +236,12 @@ func (s *HandlerTestSuite) TestRevokeSelf_RefusesADelegatedToken() {
 }
 
 func (s *HandlerTestSuite) TestRevokeSelf_All() {
-	s.Run("revoked", func() {
+	s.Run("none to revoke", func() {
 		s.store.EXPECT().GetSubjectParticipantByTokenFamily(mock.Anything, "user-1", "tfid-1").
 			Return(nil, nil).Once()
 		w := s.serve(deleteRequest(selfRequest("/users/me/sessions?exceptCurrent=false")))
-		s.Equal(http.StatusNoContent, w.Code)
+		s.Equal(http.StatusOK, w.Code)
+		s.JSONEq(`{"sessions":[]}`, w.Body.String())
 	})
 	s.Run("current session unknown", func() {
 		w := s.serve(deleteRequest(userRequest("/users/me/sessions?exceptCurrent=true")))
